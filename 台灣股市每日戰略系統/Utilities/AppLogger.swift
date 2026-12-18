@@ -18,6 +18,7 @@ enum AppError: LocalizedError {
     case decoding(String)
     case noData(String)
     case network(String)
+    case throttled(String)
 
     var errorDescription: String? {
         switch self {
@@ -26,6 +27,7 @@ enum AppError: LocalizedError {
         case .decoding(let detail): return "資料解析失敗：\(detail)"
         case .noData(let detail): return "查無資料：\(detail)"
         case .network(let detail): return "網路錯誤：\(detail)"
+        case .throttled(let source): return "\(source) 暫時限流（回傳空白），稍後再試"
         }
     }
 }

@@ -8,6 +8,10 @@ final class StrategyStore: ObservableObject {
     // MARK: 盤後資料
     @Published private(set) var latest: DailySnapshot?
     @Published private(set) var previous: DailySnapshot?
+    /// 上櫃最近一個交易日收盤行情（提供全市場掃描的上櫃股票清單）
+    @Published private(set) var otcLatest: DailySnapshot? {
+        didSet { otcCodeSet = Set(otcLatest?.quotes.map(\.code) ?? []) }
+    }
     @Published private(set) var industries: [String: String] = [:]
     @Published private(set) var preMarketItems: [PreMarketItem] = []
 
@@ -29,6 +33,10 @@ final class StrategyStore: ObservableObject {
     @Published private(set) var seriesByCode: [String: [Bar]] = [:]
     @Published private(set) var analyses: [StockAnalysis] = []
     @Published private(set) var sectorReport: SectorReport?
+    /// 全市場（上市＋上櫃）掃描結果
+    @Published private(set) var marketQuotes: [String: LiveQuote] = [:]
+    @Published private(set) var isScanningMarket = false
+    @Published private(set) var lastMarketScan: Date?
 
     // MARK: 推薦 / 使用者資料
     @Published private(set) var dayTradePicks: [Recommendation] = []
@@ -54,6 +62,12 @@ final class StrategyStore: ObservableObject {
     private var lastStage: SOPStage?
     private var bootstrapped = false
     private var tick = 0
+    private var otcCodeSet = Set<String>()
+    /// 全市場掃描：每批 100 檔、批次間隔 2.5 秒（約 20 批、50 秒）；
+    /// 上一輪結束滿 150 秒才開始下一輪（實測 2 秒間隔仍偶爾被 MIS 限流）
+    private let scanBatchSize = 100
+    private let scanPause = 2.5
+    private let scanInterval: TimeInterval = 150
 
     init(persistence: PersistenceStore = PersistenceStore()) {
         self.persistence = persistence
@@ -115,12 +129,22 @@ final class StrategyStore: ObservableObject {
     }
 
     func name(for code: String) -> String {
-        liveQuotes[code]?.name ?? latest?.quote(for: code)?.name ?? code
+        liveQuotes[code]?.name ?? marketQuotes[code]?.name ?? latest?.quote(for: code)?.name
+            ?? otcLatest?.quote(for: code)?.name ?? code
     }
 
+    /// 上櫃判斷：在上櫃清單內；清單未載入時退回「不在上市清單」
     private func isOTC(_ code: String) -> Bool {
-        guard let latest else { return false }
+        if otcCodeSet.contains(code) { return true }
+        guard otcCodeSet.isEmpty, let latest else { return false }
         return latest.quote(for: code) == nil
+    }
+
+    /// 全市場普通股代號（上市、上櫃）
+    var marketUniverse: (tse: [String], otc: [String]) {
+        let tse = (latest?.quotes ?? []).filter(\.isCommonStock).map(\.code)
+        let otc = (otcLatest?.quotes ?? []).filter(\.isCommonStock).map(\.code)
+        return (tse, otc)
     }
 
     // MARK: 生命週期
@@ -128,6 +152,11 @@ final class StrategyStore: ObservableObject {
     func bootstrap() async {
         guard !bootstrapped else { return }
         bootstrapped = true
+        // 作為單元測試宿主時不抓資料，避免與測試本身同時打 API 觸發限流
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            AppLogger.store.info("偵測到 XCTest 宿主環境，略過自動載入")
+            return
+        }
         requestNotificationPermission()
         startTimer()
         await refreshAll()
@@ -137,6 +166,7 @@ final class StrategyStore: ObservableObject {
         await loadDaily()
         await loadUSIndices()
         await refreshLive()
+        Task { await self.scanFullMarket() }
         await refreshIntraday()
     }
 
@@ -156,6 +186,11 @@ final class StrategyStore: ObservableObject {
         checkStageChange()
         guard TaipeiClock.isPollingWindow(now) else { return }
         await refreshLive()
+        let minute = TaipeiClock.minuteOfDay(now)
+        let scanDue = lastMarketScan.map { now.timeIntervalSince($0) >= scanInterval } ?? true
+        if scanDue, !isScanningMarket, minute >= TaipeiClock.hm(9, 0), minute <= TaipeiClock.hm(13, 35) {
+            Task { await self.scanFullMarket() }
+        }
         if tick % 2 == 0 { await refreshIntraday() }
     }
 
@@ -166,8 +201,11 @@ final class StrategyStore: ObservableObject {
         defer { isLoadingDaily = false }
         do {
             async let industryTask = twse.industryMap()
+            async let otcTask = twse.otcSnapshot()
             let snaps = try await twse.recentSnapshots(count: 2)
             industries = await industryTask
+            otcLatest = await otcTask
+            if otcLatest == nil { report("上櫃股票清單取得失敗，族群掃描暫時只涵蓋上市股") }
             latest = snaps.first
             previous = snaps.dropFirst().first
             guard let latest else { return }
@@ -214,6 +252,8 @@ final class StrategyStore: ObservableObject {
 
     /// MIS 即時報價：成交金額前 120 大 + 聚焦清單
     func refreshLive() async {
+        // 全市場掃描進行中時暫停，避免同時對 MIS 發請求而被限流（掃描本身已涵蓋這些股票）
+        guard !isScanningMarket else { return }
         let liquid = (latest?.quotes ?? [])
             .filter(\.isCommonStock)
             .sorted { $0.tradeValue > $1.tradeValue }
@@ -228,7 +268,38 @@ final class StrategyStore: ObservableObject {
             lastLiveUpdate = Date()
         }
         if let idx = await mis.indexQuote() { indexQuote = idx }
-        sectorReport = SectorEngine.analyze(quotes: Array(liveQuotes.values), industries: industries)
+        updateSectorReport()
+    }
+
+    /// 全市場（上市＋上櫃普通股）即時報價掃描，供第 7 步族群分析使用
+    func scanFullMarket() async {
+        guard !isScanningMarket else { return }
+        let universe = marketUniverse
+        guard !universe.tse.isEmpty || !universe.otc.isEmpty else { return }
+        isScanningMarket = true
+        defer { isScanningMarket = false }
+        let started = Date()
+        let quotes = await mis.quotes(tseCodes: universe.tse, otcCodes: universe.otc,
+                                      batchSize: scanBatchSize, pause: scanPause)
+        guard !quotes.isEmpty else {
+            report("全市場掃描失敗（MIS 暫時限流或無回應），族群分析暫用上一輪結果與熱門股")
+            return
+        }
+        // 跨日清空；同日則保留上一輪結果，失敗批次的股票不會從排名消失
+        let sameDay = lastMarketScan.map { TaipeiClock.dateKey($0) == TaipeiClock.dateKey(Date()) } ?? false
+        marketQuotes = (sameDay ? marketQuotes : [:]).merging(quotes) { _, new in new }
+        let expected = universe.tse.count + universe.otc.count
+        if quotes.count < expected * 8 / 10 {
+            report("全市場掃描只取得 \(quotes.count)/\(expected) 檔（MIS 限流），未取得的沿用上一輪報價")
+        }
+        lastMarketScan = Date()
+        updateSectorReport()
+        AppLogger.store.info("全市場掃描完成：\(quotes.count) 檔，耗時 \(Int(Date().timeIntervalSince(started))) 秒")
+    }
+
+    private func updateSectorReport() {
+        let merged = SectorEngine.merge(market: marketQuotes, live: liveQuotes)
+        sectorReport = SectorEngine.analyze(quotes: Array(merged.values), industries: industries)
     }
 
     /// Yahoo 5 分 K：聚焦清單 + 加權指數，並重新計算所有分析
@@ -327,7 +398,7 @@ final class StrategyStore: ObservableObject {
     }
 
     func lastPrice(for code: String) -> Double? {
-        liveQuotes[code]?.last ?? seriesByCode[code]?.last?.close
+        liveQuotes[code]?.last ?? marketQuotes[code]?.last ?? seriesByCode[code]?.last?.close
     }
 
     func positionAdvice(_ p: Position) -> String {

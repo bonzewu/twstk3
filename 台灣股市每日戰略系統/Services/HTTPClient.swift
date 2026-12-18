@@ -12,9 +12,12 @@ struct HTTPClient {
     /// 一般瀏覽器 UA，避免部分公開 API 拒絕無 UA 的請求（不含任何個人資訊）
     static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15"
 
-    func get(_ urlString: String, headers: [String: String] = [:], retries: Int = 1) async throws -> Data {
+    /// - Parameter timeout: 單次請求逾時秒數；nil 使用 session 預設（20 秒）
+    func get(_ urlString: String, headers: [String: String] = [:], retries: Int = 1,
+             timeout: TimeInterval? = nil) async throws -> Data {
         guard let url = URL(string: urlString) else { throw AppError.badURL(urlString) }
         var request = URLRequest(url: url)
+        if let timeout { request.timeoutInterval = timeout }
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
 

@@ -15,6 +15,9 @@ struct SectorReport: Hashable {
     let groups: [SectorGroup]
     let isThemeDay: Bool
     let advice: String
+    /// 本次參與排名的檔數（上市、上櫃）
+    var scannedTSE: Int = 0
+    var scannedOTC: Int = 0
 
     var mainThemes: [SectorGroup] { groups.filter { $0.count >= 3 } }
 }
@@ -42,7 +45,14 @@ enum SectorEngine {
         } else {
             advice = "漲幅板東一檔西一檔，沒有族群性：散戶盤，行情走不遠，有賺就跑，不要貪。"
         }
-        return SectorReport(topGainers: gainers, groups: groups, isThemeDay: isTheme, advice: advice)
+        return SectorReport(topGainers: gainers, groups: groups, isThemeDay: isTheme, advice: advice,
+                            scannedTSE: quotes.filter { $0.exchange != "otc" }.count,
+                            scannedOTC: quotes.filter { $0.exchange == "otc" }.count)
+    }
+
+    /// 合併全市場掃描與即時報價：同一檔取成交時間較新的那筆（純函式）
+    static func merge(market: [String: LiveQuote], live: [String: LiveQuote]) -> [String: LiveQuote] {
+        market.merging(live) { scanned, fresh in fresh.time >= scanned.time ? fresh : scanned }
     }
 
     /// 同一族群佔前 20 名 3 檔以上，且合計佔比 >= 15% 視為族群盤

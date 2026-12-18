@@ -41,11 +41,23 @@ final class LiveIntegrationTests: XCTestCase {
               + "9:30 \(analysis.signal930.rawValue) 三關 \(analysis.gatesPassed)/3 → \(analysis.verdict.label)：\(analysis.verdict.detail)")
         XCTAssertNotNil(analysis.openLow)
 
-        // ⑦ 族群
-        let codes = snaps[0].quotes.filter(\.isCommonStock).sorted { $0.tradeValue > $1.tradeValue }.prefix(100).map(\.code)
-        let quotes = await mis.quotes(tseCodes: Array(codes))
-        XCTAssertGreaterThan(quotes.count, 50)
+        // ⑦ 族群：全市場上市＋上櫃
+        XCTAssertEqual(industries["5347"], "半導體", "上櫃產業別應已合併")
+        let otcResult = await twse.otcSnapshot()
+        let otc = try XCTUnwrap(otcResult)
+        let tseCodes = snaps[0].quotes.filter(\.isCommonStock).map(\.code)
+        let otcCodes = otc.quotes.filter(\.isCommonStock).map(\.code)
+        XCTAssertGreaterThan(otcCodes.count, 500)
+        let started = Date()
+        let quotes = await mis.quotes(tseCodes: tseCodes, otcCodes: otcCodes, batchSize: 100, pause: 2.5)
+        let elapsed = Date().timeIntervalSince(started)
         let sector = SectorEngine.analyze(quotes: Array(quotes.values), industries: industries)
+        print("【全市場掃描】請求 上市 \(tseCodes.count)＋上櫃 \(otcCodes.count) 檔，取得 上市 \(sector.scannedTSE)＋上櫃 \(sector.scannedOTC) 檔，耗時 \(Int(elapsed)) 秒")
+        XCTAssertGreaterThan(Double(quotes.count), Double(tseCodes.count + otcCodes.count) * 0.9, "掃描覆蓋率應 > 90%")
+        XCTAssertGreaterThan(sector.scannedOTC, 500)
+        sector.topGainers.enumerated().forEach { i, q in
+            print("  \(i + 1). \(q.code) \(q.name) [\(q.exchange == "otc" ? "上櫃" : "上市")] \(industries[q.code] ?? "未分類") \(q.changePercent.pctString)")
+        }
         print("【族群】\(sector.advice)")
 
         // ⑪ 推薦與報告

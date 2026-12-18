@@ -96,16 +96,83 @@ actor TWSEService {
         return quotes.isEmpty ? nil : DailySnapshot(dateKey: dateKey, quotes: quotes, marketTradeValue: marketValue)
     }
 
+    // MARK: 上櫃（TPEx）
+
+    /// 取得上櫃最近一個交易日的收盤行情（每日快取一次）
+    func otcSnapshot() async -> DailySnapshot? {
+        let cacheName = "otc_daily_\(TaipeiClock.dateKey(Date()))"
+        if let cached: DailySnapshot = cache.loadCache(name: cacheName) { return cached }
+        do {
+            let json = try await http.getJSON("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes")
+            guard let snapshot = Self.parseTPExDaily(json) else {
+                AppLogger.network.error("TPEx 收盤行情解析失敗")
+                return cache.loadLatestCache(prefix: "otc_daily_")
+            }
+            cache.saveCache(snapshot, name: cacheName)
+            AppLogger.network.info("TPEx 收盤行情 \(snapshot.dateKey, privacy: .public)：\(snapshot.quotes.count) 檔")
+            return snapshot
+        } catch {
+            AppLogger.network.error("TPEx 收盤行情取得失敗：\(error.localizedDescription, privacy: .public)")
+            return cache.loadLatestCache(prefix: "otc_daily_")
+        }
+    }
+
+    /// 解析 TPEx 每日收盤行情（純函式）。日期為民國年 yyyMMdd，會轉成西元 yyyyMMdd。
+    static func parseTPExDaily(_ json: Any) -> DailySnapshot? {
+        guard let rows = json as? [[String: Any]] else { return nil }
+        let quotes: [DailyQuote] = rows.compactMap { row in
+            let str = { (key: String) in row[key] as? String }
+            guard let code = str("SecuritiesCompanyCode")?.trimmingCharacters(in: .whitespaces),
+                  let close = NumberParsing.double(str("Close")),
+                  let open = NumberParsing.double(str("Open")),
+                  let high = NumberParsing.double(str("High")),
+                  let low = NumberParsing.double(str("Low")) else { return nil }
+            return DailyQuote(
+                code: code,
+                name: str("CompanyName")?.trimmingCharacters(in: .whitespaces) ?? code,
+                volume: NumberParsing.double(str("TradingShares")) ?? 0,
+                tradeValue: NumberParsing.double(str("TransactionAmount")) ?? 0,
+                open: open, high: high, low: low, close: close,
+                change: NumberParsing.double(str("Change")?.replacingOccurrences(of: "+", with: "")) ?? 0
+            )
+        }
+        guard !quotes.isEmpty else { return nil }
+        let rocDate = (rows.first?["Date"] as? String) ?? ""
+        return DailySnapshot(dateKey: Self.gregorianKey(fromROC: rocDate) ?? rocDate, quotes: quotes, marketTradeValue: 0)
+    }
+
+    /// 民國年 yyyMMdd → 西元 yyyyMMdd
+    static func gregorianKey(fromROC roc: String) -> String? {
+        guard roc.count == 7, let year = Int(roc.prefix(3)) else { return nil }
+        return "\(year + 1911)\(roc.suffix(4))"
+    }
+
     // MARK: 產業別
 
-    /// 取得上市公司代號 → 產業名稱對照表（每日快取一次）
+    /// 取得上市＋上櫃公司代號 → 產業名稱對照表（每日快取一次）
     func industryMap() async -> [String: String] {
-        let cacheName = "industry_\(TaipeiClock.dateKey(Date()))"
+        let cacheName = "industry_all_\(TaipeiClock.dateKey(Date()))"
         if let cached: [String: String] = cache.loadCache(name: cacheName) { return cached }
+        async let listed = listedIndustries()
+        async let otc = otcIndustries()
+        let (tse, tpex) = await (listed, otc)
+        let map = tse.merging(tpex) { first, _ in first }
+        if tse.isEmpty || tpex.isEmpty {
+            AppLogger.network.error("產業別不完整：上市 \(tse.count) 檔、上櫃 \(tpex.count) 檔")
+            // 不完整時不寫入當日快取，改用最近一次完整快取補上
+            let fallback: [String: String] = cache.loadLatestCache(prefix: "industry_all_") ?? [:]
+            return fallback.merging(map) { _, new in new }
+        }
+        cache.saveCache(map, name: cacheName)
+        return map
+    }
+
+    /// 上市產業別（TWSE OpenAPI JSON）
+    private func listedIndustries() async -> [String: String] {
         do {
             let json = try await http.getJSON("https://openapi.twse.com.tw/v1/opendata/t187ap03_L")
             guard let rows = json as? [[String: Any]] else { return [:] }
-            let map: [String: String] = Dictionary(
+            return Dictionary(
                 rows.compactMap { row -> (String, String)? in
                     guard let code = row["公司代號"] as? String,
                           let industry = row["產業別"] as? String else { return nil }
@@ -113,12 +180,40 @@ actor TWSEService {
                 },
                 uniquingKeysWith: { a, _ in a }
             )
-            cache.saveCache(map, name: cacheName)
-            return map
         } catch {
-            AppLogger.network.error("產業別取得失敗：\(error.localizedDescription, privacy: .public)")
-            return cache.loadLatestCache(prefix: "industry_") ?? [:]
+            AppLogger.network.error("上市產業別取得失敗：\(error.localizedDescription, privacy: .public)")
+            return [:]
         }
+    }
+
+    /// 上櫃產業別（MOPS 開放資料 CSV；產業代碼與上市相同）
+    private func otcIndustries() async -> [String: String] {
+        do {
+            let data = try await http.get("https://mopsfin.twse.com.tw/opendata/t187ap03_O.csv")
+            guard let text = String(data: data, encoding: .utf8) else {
+                throw AppError.decoding("上櫃公司基本資料 CSV 不是 UTF-8")
+            }
+            return Self.industries(fromCSV: text)
+        } catch {
+            AppLogger.network.error("上櫃產業別取得失敗：\(error.localizedDescription, privacy: .public)")
+            return [:]
+        }
+    }
+
+    /// 從公司基本資料 CSV 取出「公司代號 → 產業名稱」（純函式）
+    static func industries(fromCSV text: String) -> [String: String] {
+        let rows = CSVParser.parse(text)
+        guard let header = rows.first,
+              let iCode = header.firstIndex(of: "公司代號"),
+              let iIndustry = header.firstIndex(of: "產業別") else { return [:] }
+        return Dictionary(
+            rows.dropFirst().compactMap { row -> (String, String)? in
+                guard row.count > max(iCode, iIndustry) else { return nil }
+                let code = row[iCode].trimmingCharacters(in: .whitespaces)
+                return code.isEmpty ? nil : (code, industryName(row[iIndustry].trimmingCharacters(in: .whitespaces)))
+            },
+            uniquingKeysWith: { a, _ in a }
+        )
     }
 
     /// TWSE 產業別代碼對照
