@@ -4,6 +4,7 @@ import SwiftUI
 enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
     case dashboard = "今日總覽"
     case sop = "SOP 流程圖"
+    case nightFutures = "⓪ 台指期夜盤"
     case premarket = "① 盤前標記"
     case monitor = "②–⑥ 盤中監控"
     case sector = "⑦ 族群分析"
@@ -18,6 +19,7 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .dashboard: return "gauge.with.dots.needle.33percent"
         case .sop: return "list.number"
+        case .nightFutures: return "moon.stars"
         case .premarket: return "sunrise"
         case .monitor: return "chart.xyaxis.line"
         case .sector: return "square.grid.3x3"
@@ -64,6 +66,7 @@ struct ContentView: View {
         switch item {
         case .dashboard: DashboardView()
         case .sop: SOPTimelineView()
+        case .nightFutures: NightFuturesView()
         case .premarket: PreMarketView()
         case .monitor: IntradayMonitorView()
         case .sector: SectorView()

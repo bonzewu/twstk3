@@ -98,11 +98,14 @@ struct MoodCard: View {
         Card(title: "8:45 情緒底色：\(mood.tone.rawValue)", systemImage: "thermometer.medium",
              tint: mood.tone == .bearish ? .green : (mood.tone == .bullish ? .red : .gray)) {
             HStack {
-                Text("台指期夜盤漲跌 %")
-                TextField("例：-1.2", text: $store.nightFuturesInput)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 90)
-                Text("（手動輸入）").font(.caption).foregroundStyle(.secondary)
+                Text("台指期夜盤")
+                if let applied = store.appliedNightFutures {
+                    PercentText(value: applied.percent)
+                    Text(applied.summary).font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("未輸入（請至「⓪ 台指期夜盤」輸入後按執行）").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
             }
             ForEach(mood.usIndices) { idx in
                 HStack {

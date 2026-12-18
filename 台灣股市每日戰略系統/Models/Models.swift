@@ -233,3 +233,62 @@ struct JournalEntry: Codable, Hashable, Identifiable {
     var mistakeToAvoid: String = ""
     var updatedAt: Date = Date()
 }
+
+// MARK: - 台指期夜盤（SOP 第 0 步）
+
+/// 夜盤輸入方式
+enum NightFuturesMode: String, Codable, CaseIterable, Hashable {
+    case percent = "漲跌幅 %"
+    case points = "漲跌點數"
+    case close = "夜盤收盤點位"
+
+    /// 是否需要日盤收盤作為換算基準
+    var needsReference: Bool { self != .percent }
+
+    var placeholder: String {
+        switch self {
+        case .percent: return "例：-1.25"
+        case .points: return "例：-280"
+        case .close: return "例：22850"
+        }
+    }
+}
+
+/// 已按「執行」套用的夜盤數字
+struct NightFuturesInput: Codable, Hashable {
+    let mode: NightFuturesMode
+    /// 使用者輸入的原始數值
+    let value: Double
+    /// 換算基準（日盤收盤），漲跌幅模式為 nil
+    let reference: Double?
+    /// 換算後的漲跌幅（%）
+    let percent: Double
+    let appliedAt: Date
+
+    /// 顯示用說明，例如「夜盤收盤 22850（基準 23130）→ -1.21%」
+    var summary: String {
+        switch mode {
+        case .percent:
+            return "漲跌幅 \(percent.pctString)"
+        case .points:
+            return String(format: "漲跌 %+.0f 點（基準 %.0f）→ %@", value, reference ?? 0, percent.pctString)
+        case .close:
+            return String(format: "夜盤收盤 %.0f（基準 %.0f）→ %@", value, reference ?? 0, percent.pctString)
+        }
+    }
+}
+
+/// 夜盤輸入驗證錯誤
+enum NightFuturesError: LocalizedError, Equatable {
+    case notANumber
+    case missingReference
+    case outOfRange(Double)
+
+    var errorDescription: String? {
+        switch self {
+        case .notANumber: return "請輸入數字（可含正負號、小數點、千分位逗號）"
+        case .missingReference: return "請輸入日盤收盤點位作為換算基準"
+        case .outOfRange(let pct): return String(format: "換算後漲跌幅 %+.2f%% 超過台指期 ±10%% 漲跌停限制，請確認輸入", pct)
+        }
+    }
+}

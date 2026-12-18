@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// 開盤 SOP 的十個階段（對應規格書與流程圖）
+/// 開盤 SOP 的階段：第 0 步（台指期夜盤）＋規格書與流程圖的十個步驟
 enum SOPStage: Int, CaseIterable, Identifiable, Hashable {
-    case premarket = 1, firstTick, firstWave, pullback, bar930, finalCheck, sector, afterTen, review, mantra
+    case nightFutures = 0, premarket, firstTick, firstWave, pullback, bar930, finalCheck, sector, afterTen, review, mantra
 
     var id: Int { rawValue }
 
@@ -10,6 +10,7 @@ enum SOPStage: Int, CaseIterable, Identifiable, Hashable {
     var window: ClosedRange<Int>? {
         let hm = TaipeiClock.hm
         switch self {
+        case .nightFutures: return hm(8, 0)...hm(8, 29)
         case .premarket: return hm(8, 30)...hm(8, 59)
         case .firstTick: return hm(9, 0)...hm(9, 4)
         case .firstWave: return hm(9, 5)...hm(9, 14)
@@ -25,6 +26,7 @@ enum SOPStage: Int, CaseIterable, Identifiable, Hashable {
 
     var timeLabel: String {
         switch self {
+        case .nightFutures: return "8:30 前"
         case .premarket: return "8:30–9:00"
         case .firstTick: return "9:00–9:05"
         case .firstWave: return "9:05–9:15"
@@ -40,6 +42,7 @@ enum SOPStage: Int, CaseIterable, Identifiable, Hashable {
 
     var title: String {
         switch self {
+        case .nightFutures: return "輸入台指期夜盤，按執行"
         case .premarket: return "先標記，不要先預測"
         case .firstTick: return "只看第一盤，不動手"
         case .firstWave: return "等第一波，這 10 分鐘不要下單"
@@ -55,6 +58,10 @@ enum SOPStage: Int, CaseIterable, Identifiable, Hashable {
 
     var checklist: [String] {
         switch self {
+        case .nightFutures:
+            return ["手動輸入台指期夜盤：漲跌幅、漲跌點數或收盤點位",
+                    "按「執行」後連動更新情緒底色、當沖推薦檔數與每日報告",
+                    "沒輸入就維持原本的輸出（只看美股）"]
         case .premarket:
             return ["掃昨天漲幅前 20 名，標三件事：",
                     "昨天漲停 → 隔日沖候選",
@@ -100,6 +107,7 @@ enum SOPStage: Int, CaseIterable, Identifiable, Hashable {
     /// 右側便利貼提示
     var note: String {
         switch self {
+        case .nightFutures: return "不是預測方向，是知道今天開盤的情緒底色"
         case .premarket: return "不是買，而是知道今天誰可能被倒、被抬"
         case .firstTick: return "先打分數，心裡有底"
         case .firstWave: return "情緒單時間，不急著進"
@@ -115,6 +123,7 @@ enum SOPStage: Int, CaseIterable, Identifiable, Hashable {
 
     var color: Color {
         switch self {
+        case .nightFutures: return .gray
         case .premarket: return .blue
         case .firstTick: return .green
         case .firstWave: return .orange

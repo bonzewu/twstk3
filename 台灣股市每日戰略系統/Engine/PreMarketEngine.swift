@@ -85,6 +85,37 @@ enum PreMarketEngine {
         }
     }
 
+    // MARK: 第 0 步：台指期夜盤
+
+    /// 將使用者輸入的夜盤數字換算成漲跌幅（純函式）
+    /// - Parameters:
+    ///   - text: 輸入文字，可含 %、千分位逗號、正負號
+    ///   - mode: 漲跌幅 / 漲跌點數 / 夜盤收盤點位
+    ///   - referenceText: 日盤收盤點位（點數、點位模式必填）
+    static func nightFuturesPercent(text: String, mode: NightFuturesMode,
+                                    referenceText: String) -> Result<(value: Double, reference: Double?, percent: Double), NightFuturesError> {
+        func number(_ raw: String) -> Double? {
+            let cleaned = raw.replacingOccurrences(of: "%", with: "")
+                .replacingOccurrences(of: ",", with: "")
+                .replacingOccurrences(of: "＋", with: "+")
+                .replacingOccurrences(of: "－", with: "-")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return Double(cleaned)
+        }
+        guard let value = number(text) else { return .failure(.notANumber) }
+        let reference = number(referenceText)
+        if mode.needsReference && (reference ?? 0) <= 0 { return .failure(.missingReference) }
+
+        let percent: Double
+        switch mode {
+        case .percent: percent = value
+        case .points: percent = value / reference! * 100
+        case .close: percent = (value - reference!) / reference! * 100
+        }
+        guard abs(percent) <= 10 else { return .failure(.outOfRange(percent)) }
+        return .success((value, mode.needsReference ? reference : nil, percent))
+    }
+
     // MARK: 8:45 情緒底色
 
     /// 依台指期夜盤與美股判斷今天開盤情緒底色

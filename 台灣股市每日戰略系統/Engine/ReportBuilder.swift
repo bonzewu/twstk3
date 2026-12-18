@@ -46,6 +46,7 @@ enum ReportBuilder {
         lines.append("## 一、開盤型態")
         if let mood {
             let night = mood.nightFuturesPercent.map { $0.pctString } ?? "未輸入"
+            // 夜盤數字只影響情緒底色，未輸入時輸出與原本相同
             let us = mood.usIndices.map { "\($0.name) \($0.changePercent.pctString)" }.joined(separator: "、")
             lines.append("- 情緒底色：**\(mood.tone.rawValue)**（台指期夜盤 \(night)；\(us.isEmpty ? "美股資料未取得" : us)）")
             lines.append("- \(mood.advice)")

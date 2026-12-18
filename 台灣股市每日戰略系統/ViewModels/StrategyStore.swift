@@ -13,9 +13,14 @@ final class StrategyStore: ObservableObject {
 
     // MARK: 情緒
     @Published private(set) var usIndices: [IndexChange] = []
-    @Published var nightFuturesInput: String = "" {
-        didSet { persistNightFutures() }
-    }
+    /// 第 0 步：輸入中的草稿（按「執行」才會生效）
+    @Published var nightFuturesDraft: String = ""
+    @Published var nightFuturesMode: NightFuturesMode = .percent
+    @Published var nightFuturesReferenceDraft: String = ""
+    /// 已套用的夜盤數字；nil 代表未輸入，維持原本的輸出
+    @Published private(set) var appliedNightFutures: NightFuturesInput?
+    /// 執行結果或錯誤訊息
+    @Published private(set) var nightFuturesStatus: String?
 
     // MARK: 盤中
     @Published private(set) var liveQuotes: [String: LiveQuote] = [:]
@@ -58,7 +63,12 @@ final class StrategyStore: ObservableObject {
         watchlist = persistence.load(name: "watchlist") ?? ["2330", "2317", "2454"]
         journal = persistence.load(name: "journal") ?? [:]
         positions = persistence.load(name: "positions_\(TaipeiClock.dateKey(Date()))") ?? []
-        nightFuturesInput = persistence.load(name: "night_\(TaipeiClock.dateKey(Date()))") ?? ""
+        appliedNightFutures = persistence.load(name: Self.nightFuturesFileName(Date()))
+        if let applied = appliedNightFutures {
+            nightFuturesMode = applied.mode
+            nightFuturesDraft = Self.plainNumber(applied.value)
+            nightFuturesReferenceDraft = applied.reference.map(Self.plainNumber) ?? ""
+        }
     }
 
     // MARK: 衍生資料
@@ -66,8 +76,11 @@ final class StrategyStore: ObservableObject {
     var currentStage: SOPStage? { SOPStage.current(at: now) }
     var todayKey: String { TaipeiClock.dateKey(now) }
 
-    var nightFuturesPercent: Double? {
-        Double(nightFuturesInput.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces))
+    var nightFuturesPercent: Double? { appliedNightFutures?.percent }
+
+    /// 換算基準建議值：加權指數最近一個交易日收盤（近似台指期日盤收盤）
+    var suggestedNightFuturesReference: Double? {
+        IntradayEngine.sessions(indexBars).last?.lastClose ?? indexQuote?.previousClose
     }
 
     var mood: MarketMood {
@@ -159,8 +172,7 @@ final class StrategyStore: ObservableObject {
             previous = snaps.dropFirst().first
             guard let latest else { return }
             preMarketItems = PreMarketEngine.scan(latest: latest, previous: previous, industries: industries)
-            dayTradePicks = RecommendationEngine.dayTradePicks(latest: latest, previous: previous,
-                                                               industries: industries, mood: mood.tone)
+            recomputeDayTradePicks()
             AppLogger.store.info("盤後資料載入完成：\(latest.dateKey, privacy: .public)，\(latest.quotes.count) 檔")
             await loadSwingPicks(latest: latest)
         } catch {
@@ -194,6 +206,7 @@ final class StrategyStore: ObservableObject {
             }
         }
         usIndices = result
+        recomputeDayTradePicks()
         if result.isEmpty { report("美股指數取得失敗，請稍後重試") }
     }
 
@@ -354,8 +367,56 @@ final class StrategyStore: ObservableObject {
 
     // MARK: 其他
 
-    private func persistNightFutures() {
-        persistence.save(nightFuturesInput, name: "night_\(TaipeiClock.dateKey(Date()))")
+    // MARK: 第 0 步：台指期夜盤
+
+    private static func nightFuturesFileName(_ date: Date) -> String {
+        "nightfutures_\(TaipeiClock.dateKey(date))"
+    }
+
+    private static func plainNumber(_ value: Double) -> String {
+        value == value.rounded() ? String(format: "%.0f", value) : String(value)
+    }
+
+    /// 按下「執行」：驗證並套用夜盤數字，連動更新情緒底色、當沖推薦與報告。
+    /// 草稿為空白時視為未輸入，回到原本的輸出。
+    func applyNightFutures() {
+        let draft = nightFuturesDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.isEmpty else {
+            clearNightFutures()
+            return
+        }
+        switch PreMarketEngine.nightFuturesPercent(text: draft, mode: nightFuturesMode,
+                                                   referenceText: nightFuturesReferenceDraft) {
+        case .failure(let error):
+            nightFuturesStatus = "❌ " + (error.errorDescription ?? "輸入有誤")
+            AppLogger.store.error("夜盤輸入無效：\(draft, privacy: .public)")
+        case .success(let result):
+            let before = mood.tone
+            let input = NightFuturesInput(mode: nightFuturesMode, value: result.value, reference: result.reference,
+                                          percent: result.percent, appliedAt: Date())
+            appliedNightFutures = input
+            persistence.save(input, name: Self.nightFuturesFileName(Date()))
+            recomputeDayTradePicks()
+            let after = mood.tone
+            nightFuturesStatus = "✅ 已套用 \(input.summary)；情緒底色 \(before.rawValue) → \(after.rawValue)"
+            AppLogger.store.info("套用夜盤 \(input.percent)%，情緒 \(after.rawValue, privacy: .public)")
+        }
+    }
+
+    /// 清除夜盤數字，所有輸出回到未輸入時的狀態
+    func clearNightFutures() {
+        appliedNightFutures = nil
+        nightFuturesDraft = ""
+        persistence.save(Optional<NightFuturesInput>.none, name: Self.nightFuturesFileName(Date()))
+        recomputeDayTradePicks()
+        nightFuturesStatus = "未輸入台指期夜盤，維持原本的輸出（只看美股）。"
+    }
+
+    /// 當沖推薦檔數受情緒底色影響（偏空時只推 2 檔），夜盤或美股變動後需重算
+    private func recomputeDayTradePicks() {
+        guard let latest else { return }
+        dayTradePicks = RecommendationEngine.dayTradePicks(latest: latest, previous: previous,
+                                                           industries: industries, mood: mood.tone)
     }
 
     func dismissMessage(_ message: String) {
